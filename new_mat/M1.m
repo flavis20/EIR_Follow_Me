@@ -2,8 +2,9 @@
 % Coppelia path to connect scene and code
 clear; clc; close all;
 
-addpath('C:/Program Files/CoppeliaRobotics/CoppeliaSimEdu/programming/zmqRemoteApi/clients/matlab');
-
+%addpath('C:/Program Files/CoppeliaRobotics/CoppeliaSimEdu/programming/zmqRemoteApi/clients/matlab');
+% Viola
+addpath('/Applications/coppeliaSim.app/Contents/Resources/programming/zmqRemoteApi/clients/matlab');
 client = RemoteAPIClient();
 sim    = client.require('sim');
 client.setStepping(true);
