@@ -1,5 +1,5 @@
 function [u_safe, is_active] = cbf_static_analytical(p, dp, u_star, p_obs, params, was_active)
-% CBF_STATIC_ANALYTICAL Legge CBF in forma chiusa con isteresi e smorzamento -alpha*h_bar
+% CBF_STATIC_ANALYTICAL closed form law CBF with hysteresis and damping -alpha*h_bar
 
 d_min  = params.r_drone + params.d_margin;
 delta  = d_min^2;
@@ -14,17 +14,17 @@ if dist2 < 1e-6
     return;
 end
 
-% Funzione barriera h e margine h_bar = h - delta
+% barrier fucntion h and margin h_bar = h - delta
 h     = dist2 + params.mu * (diff' * dp);
 h_bar = h - delta;
 
-% Condizione di allontanamento naturale con u_star (includendo -alpha * h_bar)
+% Natural outflow condition using u_star (includendo -alpha * h_bar)
 h_dot_nom = 2 * (diff' * dp) + params.mu * (dp' * dp) + params.mu * (diff' * u_star);
 in_Du_star = (h_dot_nom >= -params.alpha * h_bar);
 
-% Logica di ISTERESI:
-% - Se era spenta: si accende solo se h < delta + 0.5*delta1_offset E u_star non allontana
-% - Se era accesa: resta accesa finché h < delta1 E u_star non allontana
+% HYSTERESIS logic:
+% - If it was off: it turns on only if h < delta + 0.5*delta1_offset AND u_star does not move it further away
+% - If it was on: it remains on as long as h < delta1 AND u_star does not move it further away
 if was_active
     need_cbf = (h < delta1) && (~in_Du_star);
 else
@@ -40,7 +40,7 @@ else
 
     u_tan = Pi_perp * u_star;
 
-    % Symmetry-breaking fluido nel piano orizzontale
+    % Symmetry-breaking in horizontal plane
     if norm(u_tan) < 0.35 * norm(u_star)
         t_dir = [-diff(2); diff(1); 0];
         if norm(t_dir) > 1e-4
@@ -52,7 +52,7 @@ else
         end
     end
 
-    % Legge chiusa con termine di classe K (-alpha * h_bar): evita frenate brusche
+    % closed-form law with class term K (-alpha * h_bar): avoid sudden braking
     u_rad  = -((2 / params.mu) * (diff' * dp) + (dp' * dp) + (params.alpha / params.mu) * h_bar) * (diff / dist2);
     u_safe = u_rad + u_tan;
     is_active = true;
