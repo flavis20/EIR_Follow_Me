@@ -130,8 +130,8 @@ for k = 1:N
     end
     cbf_state = is_active;
 
-    % SO(3) controller
-    [T_ned, tau_ned]   = so3_attitude_controller(R, Omega, u_safe, psi_d, quad);
+    % SE(3) controller
+    [T_ned, tau_ned]   = SE3_attitude_controller(R, Omega, u_safe, psi_d, quad);
     [T_sim, tau_b_sim] = ned2sim(T_ned, tau_ned);
 
     sim.addForceAndTorque(drone_h, (R_sim * [0; 0; T_sim])', (R_sim * tau_b_sim)');

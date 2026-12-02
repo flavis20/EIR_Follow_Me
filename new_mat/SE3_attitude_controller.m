@@ -1,5 +1,5 @@
-function [T, tau] = so3_attitude_controller(R, Omega, u_des, psi_d, quad)
-% geometric control SO(3) (internal loop)
+function [T, tau] = SE3_attitude_controller(R, Omega, u_des, psi_d, quad)
+% geometric control SE(3) (internal loop)
 e3 = [0; 0; 1];
 
 % desired force in NED conversion
@@ -19,7 +19,7 @@ b2d = b2d / norm(b2d);
 b1d = cross(b2d, b3d);
 R_d = [b1d, b2d, b3d];
 
-% error on SO(3) 
+% error on SE(3) 
 E_R = 0.5 * (R_d' * R - R' * R_d);
 e_R = [E_R(3, 2); E_R(1, 3); E_R(2, 1)];
 
