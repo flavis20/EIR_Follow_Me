@@ -13,6 +13,7 @@ elseif ispc
     % Flavio
     addpath('C:/Program Files/CoppeliaRobotics/CoppeliaSimEdu/programming/zmqRemoteApi/clients/matlab');
 end
+
 client = RemoteAPIClient();
 sim    = client.require('sim');
 client.setStepping(true);
