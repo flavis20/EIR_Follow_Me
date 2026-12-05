@@ -36,8 +36,8 @@ quad.J      = diag([0.0025, 0.0025, 0.0045]);
 quad.T_max  = 2.0 * quad.m * quad.g;
 
 % Gains
-quad.kR     = 0.08;
-quad.kOmega = 0.025;
+quad.kR     = 0.15;
+quad.kOmega = 0.1;
 Kp          = 2.2;
 Kd          = 3.0;
 
@@ -69,7 +69,8 @@ dp_bill_filt = zeros(3, 1);
 
 dist_behind = 1.5;   % distance behind Bill
 height_des  = 1.5;   % target height [m]
-psi_d       = 0;     % fixed stable yaw
+
+psi_d = 0;
 cbf_state   = false; % hysteresis' memeory
 switches    = 0;
 
@@ -84,7 +85,7 @@ for k = 1:N
 
     [p, dp, R, Omega] = sim2ned(p_sim, cell2mat(dp_sim)', R_sim, cell2mat(om_sim)');
 
-    % position and velocity of the quadrotor of Bill + conversion in NED
+    % position and velocity of Bill + conversion in NED
     p_bill_sim = cell2mat(sim.getObjectPosition(bill_h, -1))';
     M_bill     = reshape(cell2mat(sim.getObjectMatrix(bill_h, -1)), 4, 3)';
     [p_bill_ned, ~, ~, ~] = sim2ned(p_bill_sim, zeros(3,1), eye(3), zeros(3,1));
@@ -94,8 +95,9 @@ for k = 1:N
     p_bill_prev  = p_bill_ned;
 
     dir_xy = [M_bill(1, 1); M_bill(2, 1); 0];
-    dir_xy = dir_xy / max(norm(dir_xy), 1e-6);
+    dir_xy = dir_xy / max(norm(dir_xy), 1e-6);    
 
+        
     % Obstacles position
     P_obs_ned = zeros(3, num_obs);
     dists_2d  = zeros(1, num_obs);
@@ -111,10 +113,17 @@ for k = 1:N
     if t < 3.0
         p_d  = [p0(1); p0(2); -height_des];
         dp_d = [0; 0; 0];
+        psi_d = 0;
     else
         p_behind_sim = [p_bill_sim(1:2) - dist_behind * dir_xy(1:2); height_des];
         [p_d, ~, ~, ~] = sim2ned(p_behind_sim, zeros(3,1), eye(3), zeros(3,1));
-        dp_d = dp_bill_filt;
+        dp_d  = dp_bill_filt;
+        vec_to_bill = p_bill_ned - p;
+        psi_target = -atan2(p_bill_sim(2) - p_sim(2), p_bill_sim(1) - p_sim(1));
+
+        % Inseguimento dolce dello yaw (max 1.5 rad/s)
+        err_psi = atan2(sin(psi_target - psi_d), cos(psi_target - psi_d));
+        psi_d   = psi_d + max(-1.5 * dt, min(1.5 * dt, err_psi));
     end
     ddp_d = [0; 0; 0];
 
