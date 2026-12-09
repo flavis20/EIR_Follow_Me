@@ -1,4 +1,4 @@
-%% MILESTONE M1 + M2 - Person Following with Kalman Filter (CV) & Dynamic CBF
+%% MILESTONE M2 - Person Following with Kalman Filter (CV) & Dynamic CBF
 % CoppeliaSim connection + KF target estimation + Static & Moving Obstacles CBF
 clear; clc; close all;
 rng(42); % reproducible sensor noise
