@@ -55,8 +55,8 @@ a_xy_max = 3.0;    % [m/s^2] horizontal saturation of u_star
 a_z_max  = 3.0;    % [m/s^2] vertical saturation of u_star
 
 %% CBF parameters (with moving obstacle radius)
-cbf_params.mu            = 0.8;
-cbf_params.alpha         = 1.5;    % smooth damping near obstacle
+cbf_params.mu            = 1.1;
+cbf_params.alpha         = 1.0;    % smooth damping near obstacle
 cbf_params.r_drone       = 0.45;
 cbf_params.d_margin      = 0.35;   % safety margin
 cbf_params.delta1_offset = 0.55;   % hysteresis range
