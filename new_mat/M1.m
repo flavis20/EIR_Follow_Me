@@ -184,3 +184,4 @@ axis equal; grid on; xlabel('Est [m]'); ylabel('Nord [m]');
 legend('Bill trajectory', 'Drone trajectory', '/Tree1','/Tree2','/Tree3','/Tree4','Bench');
 title('2D Fly map');
 
+

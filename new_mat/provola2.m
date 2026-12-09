@@ -10,7 +10,7 @@ elseif isunix
     % Moraz
     addpath('/home/moraz/Scaricati/CoppeliaSim_Edu_V4_10_0_rev0_Ubuntu24_04/programming/zmqRemoteApi/clients/matlab');
 elseif ispc
-    % Flavio
+    % Flavio,Antonio
     addpath('C:/Program Files/CoppeliaRobotics/CoppeliaSimEdu/programming/zmqRemoteApi/clients/matlab');
 end
 
@@ -30,6 +30,15 @@ obs_handles = [
     ];
 num_obs = length(obs_handles);
 
+% --- Moving obstacles  ---
+dyn_obs_handles =sim.getObject('/Person1');
+        
+    
+num_dyn_obs = length(dyn_obs_handles);
+
+
+cbf_dyn_state = false;   % memoria isteresi separata per gli ostacoli mobili
+
 %% drone parameters
 quad.m        = 0.52;
 quad.g        = 9.81;
@@ -47,12 +56,13 @@ Kd       = 3.0;
 a_xy_max = 3.0;    % [m/s^2] horizontal saturation of u_star
 a_z_max  = 3.0;    % [m/s^2] vertical saturation of u_star
 
-%% CBF parameters (UNCHANGED)
-cbf_params.mu            = 0.48;
+%% CBF parameters (CHANGED)
+cbf_params.mu            = 0.8;
 cbf_params.alpha         = 1.5;    % smooth damping near obstacle
 cbf_params.r_drone       = 0.45;
 cbf_params.d_margin      = 0.35;   % safety margin
 cbf_params.delta1_offset = 0.55;   % hysteresis range
+cbf_params.r_person      = 0.35;   % raggio ingombro fisico persona
 
 %% following & smooth cornering parameters
 dist_behind  = 1.7;    % arc-length distance behind Bill along his wake [m]
@@ -89,6 +99,17 @@ pos_bill_hist    = zeros(3, N);
 e_psi_hist       = zeros(1, N);
 psi_err_los_hist = zeros(1, N);
 
+% Storici per ostacoli mobili (Person1, Person2, ...)
+pos_dyn_hist        = zeros(3, max(1, num_dyn_obs), N);
+min_dist_dyn_hist   = inf(1, N);
+cbf_dyn_active_hist = zeros(1, N);
+u_star_n = zeros(1, N);  u_safe_n = zeros(1, N);  sat_hist = zeros(1, N);   % <-- nuovo
+u_star_f = zeros(3,1);
+a_meas_n = zeros(1, N);
+h_hist   = zeros(1, N);
+dp_prev  = zeros(3, 1);
+
+
 % static obstacles (read once in 2D)
 P_obs_xy = zeros(2, num_obs);
 for i = 1:num_obs
@@ -123,6 +144,17 @@ dpsi_d    = 0;
 cbf_state = false;   % hysteresis memory
 switches  = 0;
 
+%Initialize memory to estimate moving obstacles
+P_dyn_prev   = zeros(3, num_dyn_obs);
+dP_dyn_filt  = zeros(3, num_dyn_obs);
+ddP_dyn_filt = zeros(3, num_dyn_obs);
+
+for i = 1:num_dyn_obs
+    p_dyn_sim = cell2mat(sim.getObjectPosition(dyn_obs_handles(i), -1))';
+    [p_dyn_i, ~, ~, ~] = sim2ned(p_dyn_sim, zeros(3,1), eye(3), zeros(3,1));
+    P_dyn_prev(:, i) = p_dyn_i;
+end
+
 for k = 1:N
     t = k * dt;
 
@@ -155,8 +187,41 @@ for k = 1:N
     end
 
     %% 3. Obstacles at current drone altitude
+    % 3a. Ostacoli statici 
     P_obs_ned = [P_obs_xy; p(3) * ones(1, num_obs)];
     dists_2d  = vecnorm(P_obs_xy - p(1:2), 2, 1);
+    
+    % 3b. Moving obstacles (updated at every k)
+    P_dyn_ned    = zeros(3, num_dyn_obs);
+    dists_dyn_2d = zeros(1, num_dyn_obs);
+    h_dyn_vals   = zeros(1, num_dyn_obs);
+
+    for i = 1:num_dyn_obs
+        p_dyn_sim = cell2mat(sim.getObjectPosition(dyn_obs_handles(i), -1))';
+        [p_dyn_i, ~, ~, ~] = sim2ned(p_dyn_sim, zeros(3,1), eye(3), zeros(3,1));
+
+        
+        % Calcolo velocità filtrata (più reattivo: 0.70/0.30 invece di 0.85/0.15)
+        dp_dyn_raw       = (p_dyn_i - P_dyn_prev(:, i)) / dt;
+        dp_dyn_raw(3)    = 0;
+        dp_dyn_i         = 0.70 * dP_dyn_filt(:, i) + 0.30 * dp_dyn_raw;
+        P_dyn_prev(:, i) = p_dyn_i;
+        dP_dyn_filt(:, i)  = dp_dyn_i;
+        ddP_dyn_filt(:, i) = zeros(3, 1); % evita il ritardo della doppia derivata numerica
+       
+        % Accelerazione filtrata dell'ostacolo
+        ddp_dyn_raw        = (dp_dyn_i - dP_dyn_filt(:, i)) / dt;
+        ddP_dyn_filt(:, i) = 0.85 * ddP_dyn_filt(:, i) + 0.15 * ddp_dyn_raw;
+        dP_dyn_filt(:, i)  = dp_dyn_i;
+
+        P_dyn_ned(:, i)    = p_dyn_i;
+        dists_dyn_2d(i)    = norm(p(1:2) - p_dyn_i(1:2));
+
+        % Valore barriera h per selezionare l'ostacolo mobile più critico
+        diff_i        = p - p_dyn_i;
+        d_diff_i      = dp - dp_dyn_i;
+        h_dyn_vals(i) = (diff_i' * diff_i) + cbf_params.mu * (diff_i' * d_diff_i);
+    end
 
     %% 4. Smooth wake target (lookahead fillet + C^2 blend + 2nd-order filter)
     s_d     = trail_s(n_tr) - dist_behind;
@@ -226,16 +291,55 @@ for k = 1:N
         u_star(1:2) = u_star(1:2) * (a_xy_max / norm(u_star(1:2)));
     end
     u_star(3) = max(-a_z_max, min(a_z_max, u_star(3)));
+    u_star_f = 0.6 * u_star_f + 0.4 * u_star;
+    u_star   = u_star_f;
 
+    
+    % Step 6a: CBF Statica (invariata)
     [d_closest, idx_closest] = min(dists_2d);
     p_obs_closest = P_obs_ned(:, idx_closest);
 
-    [u_safe, is_active] = cbf_static_analytical(p, dp, u_star, p_obs_closest, cbf_params, cbf_state);
-    if is_active ~= cbf_state
+    [u_safe_stat, is_active_stat] = cbf_static_analytical(p, dp, u_star, p_obs_closest, cbf_params, cbf_state);
+    if is_active_stat ~= cbf_state
         switches = switches + 1;
     end
-    cbf_state = is_active;
+    cbf_state = is_active_stat;
+    % Step 6b: CBF Dinamica (tutti gli ostacoli mobili, ordinati per h crescente)
+    if num_dyn_obs > 0
+        d_dyn_closest = min(dists_dyn_2d);
 
+        [~, order] = sort(h_dyn_vals);
+        u_safe = u_safe_stat;  is_active_dyn = false;
+        for rep = 1:2                          % 2 passate: il 2° vincolo può disturbare il 1°
+            for j = order
+                [u_safe, a_j] = cbf_dynamic_analytical(p, dp, u_safe, P_dyn_ned(:,j), ...
+                    dP_dyn_filt(:,j), ddP_dyn_filt(:,j), cbf_params, false);
+                is_active_dyn = is_active_dyn || a_j;
+            end
+        end
+    else
+        u_safe        = u_safe_stat;
+        d_dyn_closest = inf;
+        is_active_dyn = false;
+    end
+    a_meas = (dp(1:2) - dp_prev(1:2)) / dt;   dp_prev = dp;
+    a_meas_n(k) = norm(a_meas);
+    [~, jj] = min(dists_dyn_2d);
+    dd = p(1:2) - P_dyn_ned(1:2, jj);  vv = dp(1:2) - dP_dyn_filt(1:2, jj);
+    h_hist(k) = dd'*dd + cbf_params.mu*(dd'*vv) ...
+        - (cbf_params.r_drone + cbf_params.r_person + cbf_params.d_margin)^2;
+       % Saturazione dolce di sicurezza sull'uscita combinata delle CBF
+    a_safe_max = 4.5;
+    u_safe_pre = u_safe;                                   % <-- nuovo
+    if norm(u_safe(1:2)) > a_safe_max
+        u_safe(1:2) = u_safe(1:2) * (a_safe_max / norm(u_safe(1:2)));
+    end
+    u_star_n(k) = norm(u_star(1:2));                       % <-- nuovo
+    u_safe_n(k) = norm(u_safe(1:2));                       % <-- nuovo
+    sat_hist(k) = norm(u_safe_pre(1:2)) > a_safe_max;      % <-- nuovo
+
+    u_star_f = 0.6 * u_star_f + 0.4 * u_star;
+    u_star   = u_star_f;
     %% 7. SE(3) attitude controller + actuation in CoppeliaSim
     [T_ned, tau_ned, e_psi] = SE3_attitude_controller(R, Omega, u_safe, psi_d, dpsi_d, quad);
     [T_sim, tau_b_sim]      = ned2sim(T_ned, tau_ned);
@@ -247,9 +351,15 @@ for k = 1:N
     err_follow_hist(k)  = norm(p - p_d);
     min_dist_hist(k)    = d_closest - cbf_params.r_drone;
     dist_bill_hist(k)   = norm(p(1:2) - p_bill_ned(1:2));
+    is_active = is_active_stat || is_active_dyn;
     cbf_active_hist(k)  = is_active;
     pos_drone_hist(:,k) = p;
     pos_bill_hist(:,k)  = p_bill_ned;
+    if num_dyn_obs > 0
+        pos_dyn_hist(:, :, k)  = P_dyn_ned;
+        min_dist_dyn_hist(k) = min(dists_dyn_2d) - (cbf_params.r_drone + cbf_params.r_person);
+        cbf_dyn_active_hist(k) = is_active_dyn;
+    end
     e_psi_hist(k)       = e_psi;
 
     if -p(3) < 0.15 && t > t_takeoff
@@ -300,3 +410,50 @@ plot(P_obs_xy(2,:), P_obs_xy(1,:), 'ro', 'MarkerSize', 10, 'MarkerFaceColor', 'r
 axis equal; grid on; xlabel('Est [m]'); ylabel('Nord [m]');
 legend('Bill trajectory', 'Drone trajectory', 'Obstacles');
 title('2D Fly map');
+
+%%Report and Plots M2
+if num_dyn_obs > 0
+    fprintf('=== MILESTONE M2 metrics ===\n');
+    fprintf('Min distance moving obstacles:       %.3f m\n', min(min_dist_dyn_hist(1:N)));
+    fprintf('Active time Dynamic CBF:             %.1f %%\n', 100 * mean(cbf_dyn_active_hist(1:N)));
+end
+figure('Name', 'Milestone M2', 'Color', 'w');
+
+subplot(2,2,1);
+plot(t_hist, err_follow_hist(1:N), 'b-', 'LineWidth', 1.5); hold on;
+plot(t_hist, dist_bill_hist(1:N), 'g-', 'LineWidth', 1.0); grid on;
+xline(t_takeoff, 'k--'); ylabel('[m]'); legend('||p - p_d||', 'dist. from Bill');
+title('Tracking');
+
+subplot(2,2,2);
+plot(t_hist, min_dist_hist(1:N), 'r-', 'LineWidth', 1.5); hold on;
+if num_dyn_obs > 0
+    plot(t_hist, min_dist_dyn_hist(1:N), 'm-', 'LineWidth', 1.5);
+end
+yline(0, 'k--', 'Collision'); grid on;
+ylabel('Distance [m]');
+if num_dyn_obs > 0
+    legend('Static obstacles', 'Moving obstacles', 'Collision');
+else
+    legend('Static obstacles', 'Collision');
+end
+title('Minimum distance from obstacles');
+
+subplot(2,2,[3 4]);
+plot(pos_bill_hist(2,1:N), pos_bill_hist(1,1:N), 'g--', 'LineWidth', 1.5); hold on;
+plot(pos_drone_hist(2,1:N), pos_drone_hist(1,1:N), 'b-', 'LineWidth', 1.5);
+plot(P_obs_xy(2,:), P_obs_xy(1,:), 'ro', 'MarkerSize', 10, 'MarkerFaceColor', 'r');
+leg_entries = {'Bill trajectory', 'Drone trajectory', 'Static obstacles'};
+
+if num_dyn_obs > 0
+    colors_dyn = {'m', 'c', [0.85 0.33 0.10]};
+    for i = 1:num_dyn_obs
+        c_i = colors_dyn{mod(i-1, length(colors_dyn)) + 1};
+        traj_e = squeeze(pos_dyn_hist(2, i, 1:N));
+        traj_n = squeeze(pos_dyn_hist(1, i, 1:N));
+        plot(traj_e, traj_n, '--', 'Color', c_i, 'LineWidth', 1.4);
+        plot(traj_e(end), traj_n(end), 's', 'Color', c_i, 'MarkerFaceColor', c_i, 'MarkerSize', 8);
+        leg_entries{end+1} = sprintf('Person%d trajectory', i);
+        leg_entries{end+1} = sprintf('Person%d end', i);
+    end
+end
