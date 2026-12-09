@@ -14,11 +14,11 @@ if dist2 < 1e-6
     return;
 end
 
-% barrier fucntion h and margin h_bar = h - delta
+% barrier function h and margin h_bar = h - delta
 h     = dist2 + params.mu * (diff' * dp);
 h_bar = h - delta;
 
-% Natural outflow condition using u_star (includendo -alpha * h_bar)
+% Natural outflow condition using u_star (include -alpha * h_bar)
 h_dot_nom = 2 * (diff' * dp) + params.mu * (dp' * dp) + params.mu * (diff' * u_star);
 in_Du_star = (h_dot_nom >= -params.alpha * h_bar);
 
