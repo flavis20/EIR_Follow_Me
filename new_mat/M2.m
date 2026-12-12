@@ -30,13 +30,15 @@ obs_handles = [
     sim.getObject('/Tree2');
     sim.getObject('/Tree3');
     sim.getObject('/Tree4');
-    sim.getObject('/Bench')
+    sim.getObject('/Bench');
+    %sim.getObject('/Person2')
     ];
 num_obs = length(obs_handles);
 
 % --- Moving obstacles ---
 dyn_obs_handles = [
-    sim.getObject('/Person1')
+    sim.getObject('/Person1');
+    %sim.getObject('/Person3');
     ];
 num_dyn_obs     = length(dyn_obs_handles);
 all_obs_handles = [obs_handles(:); dyn_obs_handles(:)];
