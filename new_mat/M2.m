@@ -2,7 +2,10 @@
 % CoppeliaSim connection + KF target estimation + Static & Moving Obstacles CBF
 clear; clc; close all;
 rng(42); % reproducible sensor noise
-
+cbf_mode = 'qp';   %CBF-QP con quadprog
+%cbf_mode = 'analytical'; %closed form with isteresis
+vis_cbf_enable = true;   % Twist M3: true = Visibility CBF attiva | false = baseline
+%vis_cbf_enable = false; %visibility disattiva
 % CoppeliaSim ZMQ Remote API path (automatic OS detection)
 if ismac
     % Viola (macOS)
@@ -35,41 +38,72 @@ num_obs = length(obs_handles);
 dyn_obs_handles = [
     sim.getObject('/Person1')
     ];
-num_dyn_obs = length(dyn_obs_handles);
+num_dyn_obs     = length(dyn_obs_handles);
+all_obs_handles = [obs_handles(:); dyn_obs_handles(:)];
 
 %% Drone parameters
 quad.m        = 0.52;
 quad.g        = 9.81;
 quad.J        = diag([0.0025, 0.0025, 0.0045]);
 quad.T_max    = 2.0 * quad.m * quad.g;
-quad.max_tilt = deg2rad(30);           % physical tilt cap [rad]
+quad.max_tilt = deg2rad(25);           % physical tilt cap [rad] (smoother flight)
 
-% Attitude gains [roll; pitch; yaw] (stable at dt = 50 ms)
-quad.kR     = [0.15; 0.15; 0.25];
-quad.kOmega = [0.08; 0.08; 0.10];
+% Attitude gains [roll; pitch; yaw] (near-deadbeat positive discrete poles at dt = 50 ms)
+quad.kR     = [0.12; 0.12; 0.18];
+quad.kOmega = [0.055; 0.055; 0.075];
 
-% Outer-loop PD gains + nominal acceleration saturation
-Kp       = 2.2;
-Kd       = 3.0;
+% Outer-loop PD gains + nominal acceleration saturation (overdamped cruise)
+Kp       = 1.6;
+Kd       = 2.8;
 a_xy_max = 3.0;    % [m/s^2] horizontal saturation of u_star
 a_z_max  = 3.0;    % [m/s^2] vertical saturation of u_star
 
-%% CBF parameters (with moving obstacle radius)
-cbf_params.mu            = 1.1;
-cbf_params.alpha         = 1.0;    % smooth damping near obstacle
-cbf_params.r_drone       = 0.45;
-cbf_params.d_margin      = 0.35;   % safety margin
-cbf_params.delta1_offset = 0.55;   % hysteresis range
-cbf_params.r_person      = 0.35;   % raggio ingombro fisico persona
+%% CBF parameters (unified & automatic static/moving classification)
+cbf_params.mu              = 0.95;   % anticipation for moving obstacles
+cbf_params.alpha           = 1.6;    % damping for moving obstacles
+cbf_params.mu_static       = 0.50;   % anticipation for stationary obstacles
+cbf_params.alpha_static    = 1.5;    % damping for stationary obstacles
+cbf_params.v_obs_low       = 0.03;   % [m/s] sotto questa soglia l'ostacolo è considerato statico
+cbf_params.v_obs_high      = 0.25;   % [m/s] sopra questa soglia piena anticipazione dinamica
+cbf_params.r_drone         = 0.45;
+cbf_params.d_margin        = 0.55;   % safety margin for moving obstacles (compensates tilt lag)
+cbf_params.d_margin_static = 0.20;   % safety margin for stationary cylinders (0.45+0.22+0.20 = 0.87 m)
+cbf_params.delta1_offset   = 0.55;   % hysteresis range
+cbf_params.r_tree          = 0.22;   % physical tree trunk/occlusion radius [m]
+cbf_params.r_bench         = 0.35;   % physical bench radius [m]
+cbf_params.r_person        = 0.35;   % physical person radius [m]
+cbf_params.viol_hyst       = 0.25;   % violation hysteresis deadband
+cbf_params.p_slack         = 1e4;    % penalità slack collisione nella CBF-QP
+% Visibility CBF (Twist M3) parameters
+cbf_params.mu_vis          = 0.65;   % anticipation for LOS occlusion avoidance
+cbf_params.alpha_vis       = 1.5;    % damping for LOS barrier
+cbf_params.margin_vis      = 0.15;   % extra visual clearance around cylinder [m]
+cbf_params.p_slack_vis     = 25;     % soft slack penalty (calibrated for ||a_v|| <= 1)
+cbf_params.z_bill_vis      = 1.0;    % height of Bill's torso center [m]
+a_vis_max                  = 1.2;    % [m/s^2] authority cap for Visibility CBF (analytical)
+a_safe_max                 = 4.5;    % [m/s^2] limite di sicurezza uscita CBF
+
+r_obs_static = repmat(cbf_params.r_tree, 1, num_obs);
+h_obs_static = repmat(4.0, 1, num_obs);
+if num_obs >= 5
+    r_obs_static(5) = cbf_params.r_bench;
+    h_obs_static(5) = 0.90;
+end
+r_obs_dyn   = cbf_params.r_person * ones(1, num_dyn_obs);
+h_obs_dyn   = 1.75 * ones(1, num_dyn_obs);
+r_obs_all   = [r_obs_static, r_obs_dyn];
+h_obs_all   = [h_obs_static, h_obs_dyn];
+num_all_obs = num_obs + num_dyn_obs;
 
 %% Following & smooth cornering parameters
 dist_behind  = 1.7;    % arc-length distance behind Bill along his wake [m]
 height_des   = 1.5;    % target flight height [m]
 t_takeoff    = 3.0;    % vertical take-off duration [s]
 t_blend      = 3.5;    % C^2 horizontal blend onto Bill's wake [s]
-wn_ref       = 2.4;    % 2nd-order C^2 reference filter natural freq [rad/s]
-v_ref_max    = 1.5;    % max reference speed [m/s]
-a_ref_max    = 2.2;    % max reference acceleration [m/s^2]
+wn_ref       = 1.7;    % 2nd-order C^2 reference filter natural freq [rad/s]
+v_ref_max    = 1.45;   % max reference speed [m/s]
+a_ref_max    = 1.5;    % max reference acceleration [m/s^2] (gentler recovery)
+max_ref_lead = 0.90;   % [m] anti-windup tether on p_d
 
 wake_offsets = linspace(-1.2, 1.2, 7);
 wake_weights = [1, 2, 3, 4, 3, 2, 1];
@@ -77,7 +111,7 @@ wake_weights = wake_weights / sum(wake_weights);
 
 cam_offset   = -pi/2;  % -pi/2 -> CoppeliaSim body +X (front) points at Bill
 yaw_rate_max = 1.5;    % max yaw reference rate [rad/s]
-k_psi_ref    = 2.0;    % yaw reference tracking gain [1/s]
+k_psi_ref    = 1.6;    % yaw reference tracking gain [1/s]
 
 %% Simulated Onboard Camera / Range Sensor parameters
 sensor.sample_every    = 2;      % 1 measurement every 2 steps (10 Hz if dt=0.05s)
@@ -88,8 +122,10 @@ sensor.max_range       = 12.0;   % [m]
 sensor.sigma_depth     = 0.08;   % noise along optical axis (+b2) [m]
 sensor.sigma_lat       = 0.04;   % horizontal lateral noise [m]
 sensor.sigma_vert      = 0.04;   % vertical noise [m]
-sensor.check_occlusion = false;  % set true to simulate tree LOS occlusions
-sensor.obs_occ_radius  = 0.25;   % [m]
+sensor.check_occlusion = true;   % Twist M3: true = dropout reali su occlusioni/FOV
+sensor.obs_occ_radius  = 0.22;   % [m] default fallback radius
+sensor.z_bill_vis      = 1.0;    % [m] Bill torso center height
+sensor.cam_pitch_deg   = 20;     % [deg] downward camera tilt
 
 %% Start simulation
 sim.startSimulation();
@@ -97,7 +133,7 @@ dt = sim.getSimulationTimeStep();
 N  = round(45.0 / dt);
 
 %% Kalman Filter (Constant Velocity) initialization
-sigma_a  = 0.9;   % process acceleration std [m/s^2]
+sigma_a  = 0.65;  % process acceleration std [m/s^2] (cleaner velocity estimate)
 sigma_p0 = 0.2;   % initial position std [m]
 sigma_v0 = 0.6;   % initial velocity std [m/s]
 kf = kf_cv_init(dt, sigma_a, sigma_p0, sigma_v0);
@@ -127,7 +163,14 @@ cbf_dyn_active_hist = zeros(1, N);
 u_star_n            = zeros(1, N);
 u_safe_n            = zeros(1, N);
 sat_hist            = zeros(1, N);
-u_star_f            = zeros(3, 1);
+t_cbf_hist          = zeros(1, N);
+u_diff_hist         = zeros(1, N);
+slack_hist          = zeros(1, N);
+visible_hist        = false(1, N);
+occluded_hist       = false(1, N);
+los_clear_hist      = inf(1, N);
+vis_active_hist     = false(1, N);
+a_ref_f             = zeros(3, 1);
 a_meas_n            = zeros(1, N);
 h_hist              = zeros(1, N);
 dp_prev             = zeros(3, 1);
@@ -161,19 +204,18 @@ v_target_f  = zeros(3, 1);
 
 psi_d         = NaN;
 dpsi_d        = 0;
-cbf_state     = false;   % hysteresis memory static CBF
-cbf_dyn_state = false;   % hysteresis memory dynamic CBF
+cbf_states    = false(1, num_all_obs);   % per-obstacle hysteresis memory
 switches      = 0;
 
-% Initialize memory to estimate moving obstacles
-P_dyn_prev   = zeros(3, num_dyn_obs);
-dP_dyn_filt  = zeros(3, num_dyn_obs);
-ddP_dyn_filt = zeros(3, num_dyn_obs);
+% Initialize memory to estimate ALL obstacles online (no static/moving flag)
+P_all_prev   = zeros(3, num_all_obs);
+dP_all_filt  = zeros(3, num_all_obs);
+ddP_all_filt = zeros(3, num_all_obs);
 
-for i = 1:num_dyn_obs
-    p_dyn_sim = cell2mat(sim.getObjectPosition(dyn_obs_handles(i), -1))';
-    [p_dyn_i, ~, ~, ~] = sim2ned(p_dyn_sim, zeros(3,1), eye(3), zeros(3,1));
-    P_dyn_prev(:, i) = p_dyn_i;
+for i = 1:num_all_obs
+    p_o_sim = cell2mat(sim.getObjectPosition(all_obs_handles(i), -1))';
+    [p_o_i, ~, ~, ~] = sim2ned(p_o_sim, zeros(3,1), eye(3), zeros(3,1));
+    P_all_prev(:, i) = p_o_i;
 end
 
 for k = 1:N
@@ -198,46 +240,39 @@ for k = 1:N
     v_bill_true = (p_bill_true - p_bill_prev) / dt;
     p_bill_prev = p_bill_true;
 
-    %% 3. Simulated onboard sensor + Kalman Filter update
-    [z_ned, R_meas_ned, meas_valid] = simulate_target_sensor( ...
-        p_bill_true, p, R, P_obs_xy, k, sensor);
+    %% 3. Obstacles state estimation (unified: needed by sensor occlusions & CBF)
+    P_all_ned = zeros(3, num_all_obs);
+    dists_all = zeros(1, num_all_obs);
+
+    for i = 1:num_all_obs
+        p_o_sim = cell2mat(sim.getObjectPosition(all_obs_handles(i), -1))';
+        [p_o_i, ~, ~, ~] = sim2ned(p_o_sim, zeros(3,1), eye(3), zeros(3,1));
+
+        dp_o_raw           = (p_o_i - P_all_prev(:, i)) / dt;
+        dp_o_raw(3)        = 0;
+        dp_o_i             = 0.50 * dP_all_filt(:, i) + 0.50 * dp_o_raw;
+        ddp_o_raw          = (dp_o_i - dP_all_filt(:, i)) / dt;
+        ddP_all_filt(:, i) = 0.85 * ddP_all_filt(:, i) + 0.15 * ddp_o_raw;
+
+        P_all_prev(:, i)   = p_o_i;
+        dP_all_filt(:, i)  = dp_o_i;
+
+        p_o_i(3)           = p(3);
+        P_all_ned(:, i)    = p_o_i;
+        dists_all(i)       = norm(p(1:2) - p_o_i(1:2));
+    end
+    dists_2d = dists_all(1:num_obs);
+    if num_dyn_obs > 0
+        P_dyn_ned    = P_all_ned(:, num_obs+1:end);
+        dP_dyn_filt  = dP_all_filt(:, num_obs+1:end);
+        dists_dyn_2d = dists_all(num_obs+1:end);
+    end
+
+    %% 4. Simulated onboard sensor (3D cylinder occlusions & FOV) + Kalman Filter
+    [z_ned, R_meas_ned, meas_valid, sens_status] = simulate_target_sensor( ...
+        p_bill_true, p, R, P_all_ned(1:2, :), k, sensor, r_obs_all, h_obs_all);
 
     [kf, ~] = kf_cv_step(kf, z_ned, R_meas_ned, meas_valid);
-
-    %% 4. Obstacles at current drone altitude (Static + Dynamic)
-    % 4a. Ostacoli statici
-    P_obs_ned = [P_obs_xy; p(3) * ones(1, num_obs)];
-    dists_2d  = vecnorm(P_obs_xy - p(1:2), 2, 1);
-
-    % 4b. Ostacoli mobili (aggiornati ad ogni passo k)
-    P_dyn_ned    = zeros(3, num_dyn_obs);
-    dists_dyn_2d = zeros(1, num_dyn_obs);
-    h_dyn_vals   = zeros(1, num_dyn_obs);
-
-    for i = 1:num_dyn_obs
-        p_dyn_sim = cell2mat(sim.getObjectPosition(dyn_obs_handles(i), -1))';
-        [p_dyn_i, ~, ~, ~] = sim2ned(p_dyn_sim, zeros(3,1), eye(3), zeros(3,1));
-
-        % Velocità filtrata dell'ostacolo mobile
-        dp_dyn_raw       = (p_dyn_i - P_dyn_prev(:, i)) / dt;
-        dp_dyn_raw(3)    = 0;
-        dp_dyn_i         = 0.70 * dP_dyn_filt(:, i) + 0.30 * dp_dyn_raw;
-
-        % Accelerazione filtrata dell'ostacolo mobile
-        ddp_dyn_raw        = (dp_dyn_i - dP_dyn_filt(:, i)) / dt;
-        ddP_dyn_filt(:, i) = 0.85 * ddP_dyn_filt(:, i) + 0.15 * ddp_dyn_raw;
-
-        P_dyn_prev(:, i)   = p_dyn_i;
-        dP_dyn_filt(:, i)  = dp_dyn_i;
-
-        P_dyn_ned(:, i)    = p_dyn_i;
-        dists_dyn_2d(i)    = norm(p(1:2) - p_dyn_i(1:2));
-
-        % Valore barriera h per ordinare gli ostacoli mobili dal più critico
-        diff_i        = p - p_dyn_i;
-        d_diff_i      = dp - dp_dyn_i;
-        h_dyn_vals(i) = (diff_i' * diff_i) + cbf_params.mu * (diff_i' * d_diff_i);
-    end
 
     %% 5. Controller uses ONLY Kalman Filter estimates (p_bill_hat, v_bill_hat)
     if kf.initialized
@@ -285,9 +320,10 @@ for k = 1:N
         dpsi_los = (r_los(1) * v_rel(2) - r_los(2) * v_rel(1)) / r2;
         err_los  = atan2(sin(psi_los - psi_d), cos(psi_los - psi_d));
         if t >= 1.5
-            dpsi_d = dpsi_los + k_psi_ref * err_los;
-            dpsi_d = max(-yaw_rate_max, min(yaw_rate_max, dpsi_d));
-            psi_d  = psi_d + dpsi_d * dt;
+            dpsi_cmd = dpsi_los + k_psi_ref * err_los;
+            dpsi_cmd = max(-yaw_rate_max, min(yaw_rate_max, dpsi_cmd));
+            dpsi_d   = 0.75 * dpsi_d + 0.25 * dpsi_cmd;
+            psi_d    = psi_d + dpsi_d * dt;
         else
             dpsi_d = 0;
         end
@@ -314,57 +350,103 @@ for k = 1:N
     end
     v_target_raw = (target - target_prev) / dt;
     target_prev  = target;
-    v_target_f   = 0.75 * v_target_f + 0.25 * v_target_raw;
+    v_target_f   = 0.90 * v_target_f + 0.10 * v_target_raw;
 
     a_ref = wn_ref^2 * (target - p_d) + 2 * wn_ref * (v_target_f - dp_d);
     if norm(a_ref(1:2)) > a_ref_max
         a_ref(1:2) = a_ref(1:2) * (a_ref_max / norm(a_ref(1:2)));
     end
     a_ref(3) = max(-2.0, min(2.0, a_ref(3)));
+    a_ref_f  = 0.75 * a_ref_f + 0.25 * a_ref;
 
-    dp_d = dp_d + a_ref * dt;
+    dp_d = dp_d + a_ref_f * dt;
     if norm(dp_d(1:2)) > v_ref_max
         dp_d(1:2) = dp_d(1:2) * (v_ref_max / norm(dp_d(1:2)));
     end
     p_d   = p_d + dp_d * dt;
-    ddp_d = a_ref;
+    ddp_d = a_ref_f;
 
-    %% 6. Nominal PD + Static CBF + Dynamic CBF + SE(3) attitude controller
+    % Anti-windup: prevent p_d from running far ahead while the drone is slowed by CBF
+    if t >= t_takeoff
+        e_lead = p_d(1:2) - p(1:2);
+        if norm(e_lead) > max_ref_lead
+            p_d(1:2)   = p(1:2) + max_ref_lead * (e_lead / norm(e_lead));
+            dp_d(1:2)  = 0.7 * dp_d(1:2) + 0.3 * dp(1:2);
+            ddp_d(1:2) = 0.3 * ddp_d(1:2);
+        end
+    end
+
+    %% 6. Nominal PD + Unified automatic CBF + SE(3) attitude controller
     u_star = nominal_controller(Kp, Kd, p, dp, p_d, dp_d, ddp_d);
     if norm(u_star(1:2)) > a_xy_max
         u_star(1:2) = u_star(1:2) * (a_xy_max / norm(u_star(1:2)));
     end
     u_star(3) = max(-a_z_max, min(a_z_max, u_star(3)));
-    u_star_f  = 0.6 * u_star_f + 0.4 * u_star;
-    u_star    = u_star_f;
 
-    % Step 6a: CBF Statica
-    [d_closest, idx_closest] = min(dists_2d);
-    p_obs_closest = P_obs_ned(:, idx_closest);
-
-    [u_safe_stat, is_active_stat] = cbf_static_analytical(p, dp, u_star, p_obs_closest, cbf_params, cbf_state);
-    if is_active_stat ~= cbf_state
-        switches = switches + 1;
+    % Step 6: CBF Unificata ('analytical' vs 'qp') + Visibility CBF (Twist M3)
+    if vis_cbf_enable && kf.initialized
+        [A_vis, b_vis, ~, ~] = cbf_visibility_constraints(p, dp, p_bill_hat, v_bill_hat, ...
+            P_all_ned, dP_all_filt, ddP_all_filt, r_obs_all, h_obs_all, cbf_params, u_star(1:2));
+    else
+        A_vis = zeros(0, 2);
+        b_vis = zeros(0, 1);
     end
-    cbf_state = is_active_stat;
 
-    % Step 6b: CBF Dinamica (tutti gli ostacoli mobili, ordinati per h crescente)
-    if num_dyn_obs > 0
-        [~, order] = sort(h_dyn_vals);
-        u_safe = u_safe_stat;
-        is_active_dyn = false;
-        for rep = 1:2   % 2 passate: il 2° vincolo può disturbare il 1°
-            for j = order
-                [u_safe, a_j] = cbf_dynamic_analytical(p, dp, u_safe, P_dyn_ned(:,j), ...
-                    dP_dyn_filt(:,j), ddP_dyn_filt(:,j), cbf_params, cbf_dyn_state);
-                is_active_dyn = is_active_dyn || a_j;
+    t_cbf_tic = tic;
+    if strcmpi(cbf_mode, 'qp')
+        [u_safe, new_states, slack_val, is_vis_active] = cbf_qp(p, dp, u_star, ...
+            P_all_ned, dP_all_filt, ddP_all_filt, r_obs_all, cbf_params, a_safe_max, A_vis, b_vis);
+    else
+        % Modalità analitica: Visibility CBF (soft) PRIMA, Collision CBF (hard) DOPO
+        u_pre         = u_star;
+        is_vis_active = false;
+        for m_v = 1:size(A_vis, 1)
+            av     = A_vis(m_v, :)';
+            viol_v = b_vis(m_v) - av' * u_pre(1:2);
+            if viol_v > 0
+                u_v = (viol_v / (av' * av + 1 / cbf_params.p_slack_vis)) * av;
+                if norm(u_v) > a_vis_max
+                    u_v = u_v * (a_vis_max / norm(u_v));
+                end
+                u_pre(1:2)    = u_pre(1:2) + u_v;
+                is_vis_active = true;
             end
         end
-        cbf_dyn_state = is_active_dyn;
-    else
-        u_safe        = u_safe_stat;
-        is_active_dyn = false;
+
+        h_bar_all = zeros(1, num_all_obs);
+        for i = 1:num_all_obs
+            di    = p(1:2) - P_all_ned(1:2, i);
+            ddi   = dp(1:2) - dP_all_filt(1:2, i);
+            v_obs = norm(dP_all_filt(1:2, i));
+            s_raw = max(0, min(1, (v_obs - cbf_params.v_obs_low) / max(cbf_params.v_obs_high - cbf_params.v_obs_low, 1e-3)));
+            s_dyn = s_raw^2 * (3 - 2 * s_raw);
+            mu_i  = (1 - s_dyn) * cbf_params.mu_static + s_dyn * cbf_params.mu;
+            dm_i  = (1 - s_dyn) * cbf_params.d_margin_static + s_dyn * cbf_params.d_margin;
+            dmi   = cbf_params.r_drone + r_obs_all(i) + dm_i;
+            h_bar_all(i) = (di' * di) + mu_i * (di' * ddi) - dmi^2;
+        end
+        [~, order] = sort(h_bar_all);
+
+        u_safe     = u_pre;
+        new_states = false(1, num_all_obs);
+        for rep = 1:2   % 2 passate: un vincolo successivo può perturbare il precedente
+            for j = order
+                was_j = cbf_states(j) || new_states(j);
+                [u_safe, a_j] = cbf_dynamic_analytical(p, dp, u_safe, ...
+                    P_all_ned(:, j), dP_all_filt(:, j), ddP_all_filt(:, j), ...
+                    cbf_params, was_j, r_obs_all(j));
+                new_states(j) = new_states(j) || a_j;
+            end
+        end
+        slack_val = 0;
     end
+    t_cbf_hist(k)      = toc(t_cbf_tic);
+    slack_hist(k)      = slack_val;
+    vis_active_hist(k) = is_vis_active;
+    switches       = switches + sum(new_states ~= cbf_states);
+    cbf_states     = new_states;
+    is_active_stat = any(cbf_states(1:num_obs));
+    is_active_dyn  = any(cbf_states(num_obs+1:end));
 
     % Diagnostica & saturazione dolce di sicurezza sull'uscita combinata delle CBF
     a_meas      = (dp(1:2) - dp_prev(1:2)) / dt;
@@ -378,14 +460,14 @@ for k = 1:N
             - (cbf_params.r_drone + cbf_params.r_person + cbf_params.d_margin)^2;
     end
 
-    a_safe_max = 4.5;
     u_safe_pre = u_safe;
     if norm(u_safe(1:2)) > a_safe_max
         u_safe(1:2) = u_safe(1:2) * (a_safe_max / norm(u_safe(1:2)));
     end
-    u_star_n(k) = norm(u_star(1:2));
-    u_safe_n(k) = norm(u_safe(1:2));
-    sat_hist(k) = norm(u_safe_pre(1:2)) > a_safe_max;
+    u_star_n(k)    = norm(u_star(1:2));
+    u_safe_n(k)    = norm(u_safe(1:2));
+    u_diff_hist(k) = norm(u_safe(1:2) - u_star(1:2));
+    sat_hist(k)    = norm(u_safe_pre(1:2)) > a_safe_max;
 
     %% 7. SE(3) attitude controller + actuation in CoppeliaSim
     [T_ned, tau_ned, e_psi] = SE3_attitude_controller(R, Omega, u_safe, psi_d, dpsi_d, quad);
@@ -400,7 +482,7 @@ for k = 1:N
     psi_err_los_hist(k) = atan2(sin(psi_los_true - psi_meas), cos(psi_los_true - psi_meas));
 
     err_follow_hist(k)  = norm(p - p_d);
-    min_dist_hist(k)    = d_closest - cbf_params.r_drone;
+    min_dist_hist(k)    = min(dists_2d - (cbf_params.r_drone + r_obs_static));
     dist_bill_hist(k)   = norm(p(1:2) - p_bill_true(1:2));
     is_active           = is_active_stat || is_active_dyn;
     cbf_active_hist(k)  = is_active;
@@ -409,6 +491,9 @@ for k = 1:N
     vel_bill_hist(:,k)  = v_bill_true;
     z_meas_hist(:,k)    = z_ned;
     meas_valid_hist(k)  = meas_valid;
+    visible_hist(k)     = sens_status.visible;
+    occluded_hist(k)    = sens_status.occluded;
+    los_clear_hist(k)   = sens_status.min_los_clear;
     if num_dyn_obs > 0
         pos_dyn_hist(:, :, k)  = P_dyn_ned;
         min_dist_dyn_hist(k)   = min(dists_dyn_2d) - (cbf_params.r_drone + cbf_params.r_person);
@@ -430,16 +515,31 @@ idx_post    = max(1, round(t_takeoff / dt)):N;
 pos_est_err = vecnorm(pos_est_hist(:, 1:N) - pos_bill_hist(:, 1:N), 2, 1);
 vel_est_err = vecnorm(vel_est_hist(:, 1:N) - vel_bill_hist(:, 1:N), 2, 1);
 
-fprintf('\n=== MILESTONE M1 (Kalman Filter CV) metrics ===\n');
+fprintf('\n=== MILESTONE M3 metrics [CBF: %s | VisCBF: %d] ===\n', upper(cbf_mode), vis_cbf_enable);
 fprintf('KF Position estimation RMS:          %.3f m\n', rms(pos_est_err(idx_post), 'omitnan'));
 fprintf('KF Velocity estimation RMS:          %.3f m/s\n', rms(vel_est_err(idx_post), 'omitnan'));
 fprintf('Valid camera measurements:           %.1f %%\n', 100 * mean(meas_valid_hist(1:N)));
+fprintf('Target visible / occluded time:      %.1f %% / %.1f %%\n', ...
+    100 * mean(visible_hist(idx_post)), 100 * mean(occluded_hist(idx_post)));
+los_finite = los_clear_hist(idx_post);
+los_finite = los_finite(isfinite(los_finite));
+if ~isempty(los_finite)
+    fprintf('Min LOS cylinder clearance:          %.3f m (< 0 => occluded)\n', min(los_finite));
+end
+fprintf('Active time Visibility CBF:          %.1f %%\n', 100 * mean(vis_active_hist(idx_post)));
 fprintf('Trajectory error RMS:                %.3f m\n', rms(err_follow_hist(idx_post)));
 fprintf('Trajectory error Max:                %.3f m\n', max(err_follow_hist(idx_post)));
 fprintf('Minimum static obstacle distance:    %.3f m (0 collisions => > 0)\n', min(min_dist_hist(1:N)));
 fprintf('Minimum distance from Bill:          %.3f m\n', min(dist_bill_hist(idx_post)));
 fprintf('Active time CBF (total):             %.1f %%\n', 100 * mean(cbf_active_hist(1:N)));
 fprintf('CBF Commutation (switch):            %d (%.2f switches/s)\n', switches, switches / (N * dt));
+fprintf('CBF intervention ||u_safe-u*|| RMS/max: %.3f / %.3f m/s^2\n', ...
+    rms(u_diff_hist(1:N)), max(u_diff_hist(1:N)));
+fprintf('CBF solve time mean / max:           %.3f / %.3f ms\n', ...
+    1e3 * mean(t_cbf_hist(1:N)), 1e3 * max(t_cbf_hist(1:N)));
+if strcmpi(cbf_mode, 'qp')
+    fprintf('CBF-QP max slack:                    %.4e\n', max(slack_hist(1:N)));
+end
 fprintf('Yaw tracking error max (psi-psi_d):  %.1f deg\n', rad2deg(max(abs(e_psi_hist(idx_post)))));
 fprintf('Pointing error to Bill RMS / max:    %.1f / %.1f deg\n', ...
     rad2deg(rms(psi_err_los_hist(idx_post))), rad2deg(max(abs(psi_err_los_hist(idx_post)))));
@@ -499,8 +599,13 @@ plot(pos_bill_hist(2,1:N), pos_bill_hist(1,1:N), 'g--', 'LineWidth', 1.5); hold 
 plot(pos_est_hist(2,1:N), pos_est_hist(1,1:N), 'c-', 'LineWidth', 1.5);
 plot(z_meas_hist(2,meas_valid_hist(1:N)), z_meas_hist(1,meas_valid_hist(1:N)), 'k.', 'MarkerSize', 6);
 plot(pos_drone_hist(2,1:N), pos_drone_hist(1,1:N), 'b-', 'LineWidth', 1.5);
-plot(P_obs_xy(2,:), P_obs_xy(1,:), 'ro', 'MarkerSize', 10, 'MarkerFaceColor', 'r');
-leg_entries = {'Bill (true)', 'Bill (KF est.)', 'Camera meas.', 'Drone', 'Static obstacles'};
+plot(P_obs_xy(2,:), P_obs_xy(1,:), 'r.', 'MarkerSize', 12);
+theta_cyl = linspace(0, 2*pi, 36);
+for i = 1:num_obs
+    plot(P_obs_xy(2,i) + r_obs_static(i)*cos(theta_cyl), ...
+         P_obs_xy(1,i) + r_obs_static(i)*sin(theta_cyl), 'r-', 'LineWidth', 1.5);
+end
+leg_entries = {'Bill (true)', 'Bill (KF est.)', 'Camera meas.', 'Drone', 'Static cylinders'};
 
 if num_dyn_obs > 0
     colors_dyn = {'m', [0.49 0.18 0.56], [0.85 0.33 0.10]};
@@ -516,4 +621,39 @@ if num_dyn_obs > 0
 end
 axis equal; grid on; xlabel('Est [m]'); ylabel('Nord [m]');
 legend(leg_entries, 'Location', 'best');
-title('2D Fly map with Kalman Filter & Moving Obstacles');
+title(sprintf('2D Fly map with Cylinders & VisCBF [%s | vis=%d]', upper(cbf_mode), vis_cbf_enable));
+
+%% Save results for comparison (compare_cbf.m)
+res.cbf_mode            = lower(cbf_mode);
+res.vis_cbf_enable      = vis_cbf_enable;
+res.dt                  = dt;
+res.t_hist              = t_hist;
+res.t_takeoff           = t_takeoff;
+res.err_follow_hist     = err_follow_hist(1:N);
+res.min_dist_hist       = min_dist_hist(1:N);
+res.min_dist_dyn_hist   = min_dist_dyn_hist(1:N);
+res.dist_bill_hist      = dist_bill_hist(1:N);
+res.cbf_active_hist     = cbf_active_hist(1:N);
+res.cbf_dyn_active_hist = cbf_dyn_active_hist(1:N);
+res.switches            = switches;
+res.psi_err_los_hist    = psi_err_los_hist(1:N);
+res.t_cbf_hist          = t_cbf_hist(1:N);
+res.u_diff_hist         = u_diff_hist(1:N);
+res.slack_hist          = slack_hist(1:N);
+res.visible_hist        = visible_hist(1:N);
+res.occluded_hist       = occluded_hist(1:N);
+res.los_clear_hist      = los_clear_hist(1:N);
+res.vis_active_hist     = vis_active_hist(1:N);
+res.pos_drone_hist      = pos_drone_hist(:, 1:N);
+res.pos_bill_hist       = pos_bill_hist(:, 1:N);
+res.pos_dyn_hist        = pos_dyn_hist(:, :, 1:N);
+res.P_obs_xy            = P_obs_xy;
+res.r_obs_static        = r_obs_static;
+res.r_obs_all           = r_obs_all;
+res.num_dyn_obs         = num_dyn_obs;
+
+out_file      = sprintf('results_%s.mat', lower(cbf_mode));
+out_file_full = sprintf('results_%s_vis%d.mat', lower(cbf_mode), vis_cbf_enable);
+save(out_file, 'res');
+save(out_file_full, 'res');
+fprintf('Risultati salvati in %s e %s\n', out_file, out_file_full);
