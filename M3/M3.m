@@ -10,8 +10,8 @@ addpath(fullfile(fileparts(mfilename('fullpath')), '..', 'common'));
 rng(42);   % reproducible sensor noise
 
 %% Run configuration
-cbf_mode       = 'analytical';          % 'qp' (quadprog) | 'analytical' (closed form with hysteresis)
-vis_cbf_enable = false;          % true = Visibility CBF on | false = baseline without it
+cbf_mode       = 'qp';          % 'qp' (quadprog) | 'analytical' (closed form with hysteresis)
+vis_cbf_enable = true;          % true = Visibility CBF on | false = baseline without it
 
 %% CoppeliaSim ZMQ Remote API path (OS-dependent)
 if ismac
@@ -47,7 +47,7 @@ num_obs = length(obs_handles);
 % Moving obstacles (people)
 dyn_obs_handles = [
     sim.getObject('/Person1');
-    %sim.getObject('/Person3');
+    sim.getObject('/Person3');
     ];
 num_dyn_obs     = length(dyn_obs_handles);
 all_obs_handles = [obs_handles(:); dyn_obs_handles(:)];   % static first, then moving
@@ -81,7 +81,7 @@ cbf_params.r_drone         = 0.45;   % [m]
 cbf_params.d_margin        = 0.55;   % [m] margin for moving obstacles (compensates tilt lag)
 cbf_params.d_margin_static = 0.20;   % [m] margin for static cylinders (0.45 + 0.22 + 0.20 = 0.87 m)
 cbf_params.delta1_offset   = 0.55;   % hysteresis range
-cbf_params.r_tree          = 0.22;   % physical tree trunk / occlusion radius [m]
+cbf_params.r_tree          = 0.35;   % physical tree trunk / occlusion radius [m]
 cbf_params.r_bench         = 0.35;   % physical bench radius [m]
 cbf_params.r_person        = 0.35;   % physical person radius [m]
 cbf_params.viol_hyst       = 0.25;   % deadband of the analytical hysteresis
