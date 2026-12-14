@@ -1,8 +1,20 @@
 function [z_ned, R_meas_ned, meas_valid, status] = simulate_target_sensor( ...
     p_bill_ned, p_drone, R_drone, P_cyl_xy, k, sensor, r_cyl_all, h_cyl_all)
-% SIMULATE_TARGET_SENSOR Simulates a noisy 3D onboard RGB-D/camera sensor in NED
-% with finite sampling rate, camera FOV/range limits, and 3D cylinder occlusions.
+% SIMULATE_TARGET_SENSOR Simulates a noisy onboard RGB-D camera in NED, with
+% finite sampling rate, range/FOV limits and occlusions from vertical cylinders.
+%
+% Inputs:
+%   p_bill_ned, p_drone, R_drone : true target position, drone position and attitude
+%   P_cyl_xy                     : 2xM cylinder centres (NED, XY)
+%   k                            : control step index (used for the sampling rate)
+%   sensor                       : sensor parameters (FOV, range, noise, ...)
+%   r_cyl_all, h_cyl_all         : 1xM cylinder radii and heights (optional)
+% Outputs:
+%   z_ned, R_meas_ned : noisy position measurement and its covariance (NED)
+%   meas_valid        : true if a measurement is delivered at this step
+%   status            : visibility diagnostics (in_range, in_fov, occluded, ...)
 
+% Defaults for optional inputs
 if nargin < 7 || isempty(r_cyl_all)
     r_cyl_all = sensor.obs_occ_radius * ones(1, size(P_cyl_xy, 2));
 end
@@ -16,14 +28,15 @@ z_ned      = NaN(3, 1);
 R_meas_ned = eye(3);
 meas_valid = false;
 
-%% 1. Range & Camera FOV check (evaluated at full rate for visibility metrics)
-% In NED body frame, CoppeliaSim front optical axis (+X_sim) is +b2 (index 2).
+%% 1. Range and FOV check (evaluated at every step, for the visibility metrics)
+% The camera looks along the body +b2 axis (CoppeliaSim +X), pitched down by cam_pitch.
+% The target is aimed at its torso centre, not at the ground position.
 p_bill_torso = [p_bill_ned(1); p_bill_ned(2); -z_bill_vis];
 r_body_torso = R_drone' * (p_bill_torso - p_drone);
 
-lat      = r_body_torso(1);
-depth    = r_body_torso(2);
-vert     = r_body_torso(3);
+lat      = r_body_torso(1);   % lateral (right)
+depth    = r_body_torso(2);   % along the optical axis
+vert     = r_body_torso(3);   % vertical (down)
 rng_dist = norm(r_body_torso);
 
 in_range = (rng_dist >= sensor.min_range) && (rng_dist <= sensor.max_range);
@@ -33,7 +46,9 @@ in_fov   = (depth > 0.05) && ...
            (ang_h <= deg2rad(sensor.fov_h_deg / 2)) && ...
            (ang_v <= deg2rad(sensor.fov_v_deg / 2));
 
-%% 2. 3D Cylinder Occlusion check along LOS drone <-> Bill
+%% 2. Occlusion check: does a cylinder block the line of sight drone <-> target?
+% r points from the target to the drone; tstar in (0,1) is the position along it
+% of the point closest to each cylinder centre.
 r  = p_drone(1:2) - p_bill_ned(1:2);
 r2 = r' * r;
 occluded      = false;
@@ -44,6 +59,7 @@ if r2 > 1e-4
         o     = P_cyl_xy(:, i) - p_bill_ned(1:2);
         tstar = (r' * o) / r2;
         if tstar > 0.02 && tstar < 0.98
+            % The ray only matters if it passes below the cylinder top
             h_ray = (1 - tstar) * z_bill_vis + tstar * (-p_drone(3));
             if h_ray < h_cyl_all(i)
                 los_clear     = norm(tstar * r - o) - r_cyl_all(i);
@@ -62,15 +78,15 @@ status.occluded      = occluded;
 status.min_los_clear = min_los_clear;
 status.visible       = in_range && in_fov && (~occluded);
 
-%% 3. Sensor sampling rate & occlusion/FOV gating
+%% 3. Sampling rate and visibility gating
 if mod(k - 1, sensor.sample_every) ~= 0
-    return;
+    return;   % no new frame at this step
 end
 if sensor.check_occlusion && ~status.visible
-    return;
+    return;   % target not visible: measurement dropout
 end
 
-%% 4. Anisotropic Gaussian noise in body frame rotated back to NED
+%% 4. Anisotropic Gaussian noise in the body frame, rotated back to NED
 r_body  = R_drone' * (p_bill_ned - p_drone);
 Sigma_b = diag([sensor.sigma_lat^2, sensor.sigma_depth^2, sensor.sigma_vert^2]);
 noise_b = [sensor.sigma_lat; sensor.sigma_depth; sensor.sigma_vert] .* randn(3, 1);
